@@ -1,10 +1,11 @@
 {
   "name": "sxbcr-api",
   "version": "1.0.0",
-  "description": "SXBCR API",
+  "description": "SXBCR API Server",
   "main": "sxbcr.js",
   "scripts": {
-    "start": "node sxbcr.js"
+    "start": "node sxbcr.js",
+    "dev": "node --watch sxbcr.js"
   },
   "dependencies": {
     "axios": "^1.11.0",
@@ -13,5 +14,7 @@
   },
   "engines": {
     "node": ">=20"
-  }
+  },
+  "private": true,
+  "license": "MIT"
 }
