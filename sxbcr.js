@@ -1,6 +1,6 @@
 // ================================================================
 // BACCARAT MULTI-AI ENSEMBLE ULTRA v3.0 - FULL CODE 100%
-// GỘP TOÀN BỘ: ĐOẠN ĐẦU + AI MODULES + PREDICTOR + API + WEBSOCKET
+// GỘP TOÀN BỘ: ĐOẠN ĐẦU + AI MODULES + PREDICTOR + API + WEBSOCKET + TABLE PREDICTOR
 // KHÔNG THIẾU BẤT KỲ DÒNG NÀO
 // ================================================================
 
@@ -1160,6 +1160,107 @@ class TsKhangBridge {
   }
 }
 
+// ==================== TABLE PREDICTOR CLASS ====================
+class TablePredictor {
+    constructor() {
+        this.tableHistory = {};
+        this.tablePredictors = {};
+        this.tableBridges = {};
+    }
+
+    updateTableHistory(tableName, result) {
+        if (!this.tableHistory[tableName]) {
+            this.tableHistory[tableName] = [];
+        }
+        const hist = this.tableHistory[tableName];
+        const lastResult = hist[hist.length - 1];
+        if (lastResult !== result) {
+            hist.push(result);
+            if (hist.length > 500) {
+                hist.shift();
+            }
+            this.tablePredictors[tableName] = new TsKhangBridge(hist);
+            this.tableBridges[tableName] = new BaccaratBridgeAnalyzer(hist);
+        }
+        return hist;
+    }
+
+    getTableHistory(tableName) {
+        return this.tableHistory[tableName] || [];
+    }
+
+    predictTable(tableName) {
+        const hist = this.getTableHistory(tableName);
+        if (hist.length < 3) {
+            return {
+                success: false,
+                message: `Bàn ${tableName} chưa có đủ dữ liệu (cần ít nhất 3 kết quả)`,
+                prediction: 'B',
+                confidence: 0.5,
+                historyLength: hist.length
+            };
+        }
+
+        if (!this.tablePredictors[tableName]) {
+            this.tablePredictors[tableName] = new TsKhangBridge(hist);
+        }
+
+        const pred = this.tablePredictors[tableName].predictCurrent();
+        const bridge = this.tableBridges[tableName]?.detectCurrentBridge() || { type: 'không-xác-định', length: 0, side: null };
+        const stats = this.tablePredictors[tableName].getStats();
+
+        return {
+            success: true,
+            table: tableName,
+            prediction: pred.finalDecision,
+            confidence: pred.confidence,
+            bridge: bridge,
+            stats: stats,
+            vote: pred.vote,
+            mc: pred.mc,
+            entropy: pred.entropy,
+            zScore: pred.zScore,
+            historyLength: hist.length,
+            timestamp: new Date().toISOString()
+        };
+    }
+
+    predictAllTables() {
+        const tables = Object.keys(this.tableHistory);
+        const results = {};
+        tables.forEach(table => {
+            results[table] = this.predictTable(table);
+        });
+        return results;
+    }
+
+    addResultAndTrain(tableName, result) {
+        if (result !== 'B' && result !== 'P') return { success: false, message: 'Kết quả phải là B hoặc P' };
+        
+        const hist = this.updateTableHistory(tableName, result);
+        if (this.tablePredictors[tableName]) {
+            this.tablePredictors[tableName].addResultAndTrain(result);
+        } else {
+            this.tablePredictors[tableName] = new TsKhangBridge(hist);
+        }
+        return { success: true, table: tableName, result: result, historyLength: hist.length };
+    }
+
+    resetTable(tableName) {
+        this.tableHistory[tableName] = [];
+        this.tablePredictors[tableName] = null;
+        this.tableBridges[tableName] = null;
+        return { success: true, message: `Đã reset bàn ${tableName}` };
+    }
+
+    resetAll() {
+        this.tableHistory = {};
+        this.tablePredictors = {};
+        this.tableBridges = {};
+        return { success: true, message: 'Đã reset tất cả bàn' };
+    }
+}
+
 // ==================== HÀM DỰ ĐOÁN ĐỘC LẬP ====================
 function predictBaccarat(history, options = {}) {
     const defaultOptions = {
@@ -1281,7 +1382,6 @@ function predictByStrategy(history, strategy = 'martingale') {
     let confidence = 0.5;
     const analyzer = new BaccaratBridgeAnalyzer(clean);
     const bridge = analyzer.detectCurrentBridge();
-    const streaks = analyzer.detectStreaks();
     const patterns = analyzer.detectPatterns();
     
     switch (strategy) {
@@ -1413,6 +1513,7 @@ app.use((req, res, next) => {
 
 const tsKhang = new TsKhangBridge();
 const predictor = new BaccaratPredictor(tsKhang);
+const tablePredictor = new TablePredictor();
 
 // ==================== API ENDPOINTS ====================
 app.get('/api/baccarat', (req, res) => {
@@ -1489,6 +1590,204 @@ app.get('/api/predict/sequence/:length', (req, res) => {
     res.json(result);
 });
 
+// ==================== API DỰ ĐOÁN CHO TỪNG BÀN ====================
+app.get('/api/predict/table/:table', (req, res) => {
+    const tableName = req.params.table;
+    
+    const tableData = baccaratData.find(item => item.table === tableName);
+    if (!tableData && !tablePredictor.getTableHistory(tableName).length) {
+        return res.json({
+            success: false,
+            message: `Không tìm thấy bàn ${tableName}`,
+            availableTables: baccaratData.map(item => item.table)
+        });
+    }
+
+    if (tableData && tableData.result) {
+        const resultChar = tableData.result.trim().toUpperCase();
+        if (resultChar === 'B' || resultChar === 'P') {
+            tablePredictor.updateTableHistory(tableName, resultChar);
+        }
+    }
+
+    const result = tablePredictor.predictTable(tableName);
+    res.json(result);
+});
+
+app.get('/api/predict/all-tables', (req, res) => {
+    baccaratData.forEach(item => {
+        if (item.result) {
+            const resultChar = item.result.trim().toUpperCase();
+            if (resultChar === 'B' || resultChar === 'P') {
+                tablePredictor.updateTableHistory(item.table, resultChar);
+            }
+        }
+    });
+
+    const results = tablePredictor.predictAllTables();
+    const stats = {
+        totalTables: Object.keys(results).length,
+        timestamp: new Date().toISOString()
+    };
+
+    res.json({
+        success: true,
+        stats: stats,
+        data: results,
+        baccaratData: baccaratData
+    });
+});
+
+app.post('/api/predict/table/:table/train', (req, res) => {
+    const tableName = req.params.table;
+    const { result } = req.body;
+
+    if (!result || (result !== 'B' && result !== 'P')) {
+        return res.status(400).json({ success: false, message: 'result phải là B hoặc P' });
+    }
+
+    const trainResult = tablePredictor.addResultAndTrain(tableName, result);
+    res.json(trainResult);
+});
+
+app.post('/api/predict/all-tables/train', (req, res) => {
+    const { results } = req.body;
+    
+    if (!results || typeof results !== 'object') {
+        return res.status(400).json({ success: false, message: 'results phải là object { table: result }' });
+    }
+
+    const trained = [];
+    Object.entries(results).forEach(([table, result]) => {
+        if (result === 'B' || result === 'P') {
+            const r = tablePredictor.addResultAndTrain(table, result);
+            trained.push(r);
+        }
+    });
+
+    res.json({
+        success: true,
+        trained: trained,
+        total: trained.length
+    });
+});
+
+app.get('/api/predict/table/:table/history', (req, res) => {
+    const tableName = req.params.table;
+    const history = tablePredictor.getTableHistory(tableName);
+    const limit = parseInt(req.query.limit) || 50;
+
+    res.json({
+        success: true,
+        table: tableName,
+        history: history.slice(-limit),
+        total: history.length,
+        limit: limit
+    });
+});
+
+app.post('/api/predict/table/:table/reset', (req, res) => {
+    const tableName = req.params.table;
+    const result = tablePredictor.resetTable(tableName);
+    res.json(result);
+});
+
+app.post('/api/predict/all-tables/reset', (req, res) => {
+    const result = tablePredictor.resetAll();
+    res.json(result);
+});
+
+app.get('/api/predict/all-tables/strategy', (req, res) => {
+    const strategy = req.query.strategy || 'ensemble';
+    
+    baccaratData.forEach(item => {
+        if (item.result) {
+            const resultChar = item.result.trim().toUpperCase();
+            if (resultChar === 'B' || resultChar === 'P') {
+                tablePredictor.updateTableHistory(item.table, resultChar);
+            }
+        }
+    });
+
+    const tables = Object.keys(tablePredictor.tableHistory);
+    const results = {};
+    
+    tables.forEach(table => {
+        const hist = tablePredictor.getTableHistory(table);
+        if (hist.length >= 3) {
+            if (strategy === 'ensemble') {
+                results[table] = tablePredictor.predictTable(table);
+            } else {
+                const pred = predictByStrategy(hist, strategy);
+                results[table] = {
+                    table: table,
+                    prediction: pred.prediction,
+                    confidence: pred.confidence,
+                    strategy: strategy,
+                    bridge: new BaccaratBridgeAnalyzer(hist).detectCurrentBridge(),
+                    historyLength: hist.length
+                };
+            }
+        }
+    });
+
+    res.json({
+        success: true,
+        strategy: strategy,
+        data: results,
+        timestamp: new Date().toISOString()
+    });
+});
+
+app.get('/api/predict/compare', (req, res) => {
+    baccaratData.forEach(item => {
+        if (item.result) {
+            const resultChar = item.result.trim().toUpperCase();
+            if (resultChar === 'B' || resultChar === 'P') {
+                tablePredictor.updateTableHistory(item.table, resultChar);
+            }
+        }
+    });
+
+    const tables = Object.keys(tablePredictor.tableHistory);
+    const predictions = {};
+    const stats = {
+        totalB: 0,
+        totalP: 0,
+        avgConfidence: 0
+    };
+
+    tables.forEach(table => {
+        const pred = tablePredictor.predictTable(table);
+        if (pred.success) {
+            predictions[table] = pred;
+            if (pred.prediction === 'B') stats.totalB++;
+            else stats.totalP++;
+            stats.avgConfidence += pred.confidence;
+        }
+    });
+
+    if (tables.length > 0) {
+        stats.avgConfidence /= tables.length;
+    }
+
+    const consensus = stats.totalB > stats.totalP ? 'B' : 'P';
+    const consensusStrength = Math.abs(stats.totalB - stats.totalP) / tables.length;
+
+    res.json({
+        success: true,
+        tables: tables,
+        predictions: predictions,
+        stats: stats,
+        consensus: {
+            prediction: consensus,
+            strength: consensusStrength,
+            confidence: consensusStrength > 0.6 ? 'CAO' : 'THẤP'
+        },
+        timestamp: new Date().toISOString()
+    });
+});
+
 app.post('/api/train', (req, res) => {
     const { result } = req.body;
     if (!result || (result !== 'B' && result !== 'P')) return res.status(400).json({ success: false, message: 'result phải là B hoặc P' });
@@ -1545,16 +1844,21 @@ async function autoUpdate() {
         try {
             await fetchBaccaratData();
             if (baccaratData && baccaratData.length > 0) {
-                const latest = baccaratData.find(item => item.table === '1');
-                if (latest && latest.result) {
-                    const resultChar = latest.result.trim().toUpperCase();
-                    if (resultChar === 'B' || resultChar === 'P') {
-                        const lastHist = tsKhang.history[tsKhang.history.length - 1];
-                        if (lastHist !== resultChar) {
-                            tsKhang.addResultAndTrain(resultChar);
+                baccaratData.forEach(item => {
+                    if (item.result) {
+                        const resultChar = item.result.trim().toUpperCase();
+                        if (resultChar === 'B' || resultChar === 'P') {
+                            tablePredictor.updateTableHistory(item.table, resultChar);
+                            
+                            if (item.table === '1') {
+                                const lastHist = tsKhang.history[tsKhang.history.length - 1];
+                                if (lastHist !== resultChar) {
+                                    tsKhang.addResultAndTrain(resultChar);
+                                }
+                            }
                         }
                     }
-                }
+                });
             }
         } catch (error) {
             console.error('[AutoUpdate] Error:', error.message);
@@ -1612,6 +1916,15 @@ async function start() {
         console.log(`   GET  /api/predict/realtime`);
         console.log(`   GET  /api/predict/patterns`);
         console.log(`   GET  /api/predict/sequence/:length`);
+        console.log(`   GET  /api/predict/table/:table`);
+        console.log(`   GET  /api/predict/all-tables`);
+        console.log(`   POST /api/predict/table/:table/train`);
+        console.log(`   POST /api/predict/all-tables/train`);
+        console.log(`   GET  /api/predict/table/:table/history`);
+        console.log(`   POST /api/predict/table/:table/reset`);
+        console.log(`   POST /api/predict/all-tables/reset`);
+        console.log(`   GET  /api/predict/all-tables/strategy`);
+        console.log(`   GET  /api/predict/compare`);
         console.log(`   POST /api/train`);
         console.log(`   POST /api/train/batch`);
         console.log(`   GET  /api/status`);
@@ -1632,6 +1945,7 @@ module.exports = {
     MultiAIEnsembleUltra, 
     BaccaratBridgeAnalyzer,
     BaccaratPredictor,
+    TablePredictor,
     Utils,
     predictBaccarat,
     quickPredict,
@@ -1646,5 +1960,6 @@ module.exports = {
     baccaratData,
     lastUpdate,
     tsKhang,
-    predictor
+    predictor,
+    tablePredictor
 };
