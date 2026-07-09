@@ -1,6 +1,7 @@
 // ================================================================
 // BACCARAT MULTI-AI ENSEMBLE ULTRA v3.0 - FULL CODE 100%
-// KHÔNG THIẾU BẤT KỲ DÒNG NÀO - BAO GỒM ĐOẠN ĐẦU ĐẾN CUỐI
+// GỘP TOÀN BỘ: ĐOẠN ĐẦU + AI MODULES + PREDICTOR + API + WEBSOCKET
+// KHÔNG THIẾU BẤT KỲ DÒNG NÀO
 // ================================================================
 
 const axios = require('axios');
@@ -189,6 +190,22 @@ class Utils {
     }
     return result;
   }
+  static standardDeviation(arr) {
+    const mean = arr.reduce((a, b) => a + b, 0) / arr.length;
+    const variance = arr.reduce((a, b) => a + Math.pow(b - mean, 2), 0) / arr.length;
+    return Math.sqrt(variance);
+  }
+  static correlation(x, y) {
+    const n = x.length;
+    const sumX = x.reduce((a, b) => a + b, 0);
+    const sumY = y.reduce((a, b) => a + b, 0);
+    const sumXY = x.reduce((a, b, i) => a + b * y[i], 0);
+    const sumX2 = x.reduce((a, b) => a + b * b, 0);
+    const sumY2 = y.reduce((a, b) => a + b * b, 0);
+    const numerator = n * sumXY - sumX * sumY;
+    const denominator = Math.sqrt((n * sumX2 - sumX * sumX) * (n * sumY2 - sumY * sumY));
+    return denominator === 0 ? 0 : numerator / denominator;
+  }
 }
 
 // ==================== BASE ANALYZER ====================
@@ -235,6 +252,22 @@ class BaccaratBridgeAnalyzer {
     }
     streaks[current].push(count);
     return streaks;
+  }
+  detectRuns() {
+    const h = this.history;
+    const runs = [];
+    if (h.length === 0) return runs;
+    let current = h[0], count = 1;
+    for (let i = 1; i < h.length; i++) {
+      if (h[i] === current) count++;
+      else {
+        runs.push({ side: current, length: count });
+        current = h[i];
+        count = 1;
+      }
+    }
+    runs.push({ side: current, length: count });
+    return runs;
   }
 }
 
@@ -513,6 +546,404 @@ class RLModule {
   }
 }
 
+// ==================== PREDICTOR CLASS ====================
+class BaccaratPredictor {
+    constructor(tsKhangBridge) {
+        this.bridge = tsKhangBridge;
+        this.predictionHistory = [];
+        this.confidenceThreshold = 0.65;
+        this.minHistoryLength = 10;
+        this.maxPredictionAge = 5000;
+        this.lastPrediction = null;
+        this.lastPredictionTime = 0;
+    }
+
+    predict(history = null) {
+        const hist = history || this.bridge.history;
+        if (hist.length < this.minHistoryLength) {
+            return {
+                success: false,
+                message: `Cần ít nhất ${this.minHistoryLength} kết quả`,
+                prediction: 'B',
+                confidence: 0.5
+            };
+        }
+
+        const result = this.bridge.predictCurrent();
+        return {
+            success: true,
+            prediction: result.finalDecision,
+            confidence: result.confidence,
+            bridge: result.bridge,
+            entropy: result.entropy,
+            zScore: result.zScore,
+            vote: result.vote,
+            mc: result.mc,
+            details: result.details,
+            timestamp: new Date().toISOString()
+        };
+    }
+
+    predictSequence(length = 5, history = null) {
+        const hist = history || this.bridge.history;
+        if (hist.length < this.minHistoryLength) {
+            return { success: false, message: 'Không đủ dữ liệu' };
+        }
+
+        const predictions = [];
+        let currentHist = [...hist];
+
+        for (let i = 0; i < length; i++) {
+            const tempBridge = new TsKhangBridge(currentHist);
+            const pred = tempBridge.predictCurrent();
+            
+            predictions.push({
+                step: i + 1,
+                prediction: pred.finalDecision,
+                confidence: pred.confidence,
+                entropy: pred.entropy,
+                bridge: pred.bridge
+            });
+
+            currentHist.push(pred.finalDecision);
+        }
+
+        return {
+            success: true,
+            sequence: predictions,
+            confidence: predictions.reduce((sum, p) => sum + p.confidence, 0) / predictions.length,
+            timestamp: new Date().toISOString()
+        };
+    }
+
+    predictWithStrategy(history = null) {
+        const hist = history || this.bridge.history;
+        if (hist.length < this.minHistoryLength) {
+            return { success: false, message: 'Không đủ dữ liệu' };
+        }
+
+        const basePred = this.predict(hist);
+        if (!basePred.success) return basePred;
+
+        const analyzer = new BaccaratBridgeAnalyzer(hist);
+        const bridge = analyzer.detectCurrentBridge();
+        const patterns = analyzer.detectPatterns();
+        const streaks = analyzer.detectStreaks();
+
+        let strategy = 'default';
+        let adjustedConfidence = basePred.confidence;
+
+        if (bridge.type === 'bệt' && bridge.length >= 4) {
+            const reverse = bridge.side === 'B' ? 'P' : 'B';
+            strategy = 'reverse_bridge';
+            adjustedConfidence = Math.min(0.85, basePred.confidence * 0.9);
+            return {
+                success: true,
+                prediction: reverse,
+                confidence: adjustedConfidence,
+                strategy: strategy,
+                bridge: bridge,
+                basePrediction: basePred,
+                patterns: patterns,
+                streaks: streaks,
+                timestamp: new Date().toISOString()
+            };
+        }
+
+        if (bridge.type === 'so-le' && bridge.length >= 2) {
+            strategy = 'continue_bridge';
+            adjustedConfidence = Math.min(0.88, basePred.confidence * 1.1);
+            return {
+                success: true,
+                prediction: bridge.side || basePred.prediction,
+                confidence: adjustedConfidence,
+                strategy: strategy,
+                bridge: bridge,
+                basePrediction: basePred,
+                patterns: patterns,
+                streaks: streaks,
+                timestamp: new Date().toISOString()
+            };
+        }
+
+        const last2 = hist.slice(-2).join('');
+        if (patterns[last2] && patterns[last2] > 3) {
+            const next = last2 === 'BB' ? 'P' : (last2 === 'PP' ? 'B' : last2);
+            strategy = 'pattern_follow';
+            adjustedConfidence = Math.min(0.82, 0.7 + patterns[last2] * 0.02);
+            return {
+                success: true,
+                prediction: next,
+                confidence: adjustedConfidence,
+                strategy: strategy,
+                pattern: last2,
+                patternCount: patterns[last2],
+                basePrediction: basePred,
+                timestamp: new Date().toISOString()
+            };
+        }
+
+        return {
+            success: true,
+            prediction: basePred.prediction,
+            confidence: basePred.confidence,
+            strategy: 'ensemble_default',
+            basePrediction: basePred,
+            patterns: patterns,
+            streaks: streaks,
+            timestamp: new Date().toISOString()
+        };
+    }
+
+    predictWithRisk(history = null, riskLevel = 'medium') {
+        const hist = history || this.bridge.history;
+        const pred = this.predictWithStrategy(hist);
+        if (!pred.success) return pred;
+
+        const riskFactors = {
+            low: 0.9,
+            medium: 1.0,
+            high: 1.1
+        };
+        const factor = riskFactors[riskLevel] || 1.0;
+        pred.confidence = Math.min(0.95, pred.confidence * factor);
+
+        const stake = pred.confidence > 0.8 ? 2 : (pred.confidence > 0.65 ? 1 : 0.5);
+        pred.stake = stake;
+        pred.riskLevel = riskLevel;
+        pred.recommendation = stake >= 1 ? 'TĂNG CƯỜNG' : 'THẬN TRỌNG';
+
+        const stats = this.bridge.getStats();
+        const winRate = parseFloat(stats.winRate) || 0;
+        const maxStreak = Math.max(
+            ...Object.values(this.bridge.getStreaks()).flat(),
+            0
+        );
+
+        pred.bankroll = {
+            winRate: winRate,
+            maxStreak: maxStreak,
+            volatility: Math.abs(pred.zScore || 0) > 2 ? 'CAO' : 'THẤP',
+            confidenceLevel: pred.confidence > 0.7 ? 'CAO' : 'TRUNG BÌNH'
+        };
+
+        return pred;
+    }
+
+    getRealTimePrediction() {
+        const now = Date.now();
+        
+        if (this.lastPrediction && (now - this.lastPredictionTime) < this.maxPredictionAge) {
+            return this.lastPrediction;
+        }
+
+        const pred = this.predictWithRisk(null, 'medium');
+        this.lastPrediction = pred;
+        this.lastPredictionTime = now;
+        this.predictionHistory.push(pred);
+        
+        if (this.predictionHistory.length > 100) {
+            this.predictionHistory.shift();
+        }
+
+        return pred;
+    }
+
+    evaluateAccuracy(history = null) {
+        const hist = history || this.bridge.history;
+        if (hist.length < 20) {
+            return { success: false, message: 'Cần ít nhất 20 kết quả để đánh giá' };
+        }
+
+        let correct = 0;
+        let total = 0;
+        const results = [];
+
+        for (let i = 20; i < hist.length; i++) {
+            const train = hist.slice(0, i);
+            const actual = hist[i];
+            
+            const tempBridge = new TsKhangBridge(train);
+            const pred = tempBridge.predictCurrent();
+            
+            const isCorrect = pred.finalDecision === actual;
+            if (isCorrect) correct++;
+            total++;
+            
+            results.push({
+                index: i,
+                actual: actual,
+                predicted: pred.finalDecision,
+                confidence: pred.confidence,
+                isCorrect: isCorrect,
+                bridge: pred.bridge.type
+            });
+        }
+
+        const accuracy = total > 0 ? correct / total : 0;
+        
+        const byBridge = {};
+        results.forEach(r => {
+            if (!byBridge[r.bridge]) {
+                byBridge[r.bridge] = { correct: 0, total: 0 };
+            }
+            byBridge[r.bridge].total++;
+            if (r.isCorrect) byBridge[r.bridge].correct++;
+        });
+
+        Object.keys(byBridge).forEach(key => {
+            byBridge[key].accuracy = byBridge[key].correct / byBridge[key].total;
+        });
+
+        return {
+            success: true,
+            total: total,
+            correct: correct,
+            accuracy: (accuracy * 100).toFixed(2) + '%',
+            byBridge: byBridge,
+            details: results.slice(-30),
+            timestamp: new Date().toISOString()
+        };
+    }
+
+    findPatterns(history = null, windowSize = 5) {
+        const hist = history || this.bridge.history;
+        if (hist.length < windowSize + 1) {
+            return { success: false, message: 'Không đủ dữ liệu' };
+        }
+
+        const patterns = {};
+        
+        for (let i = 0; i < hist.length - windowSize; i++) {
+            const pattern = hist.slice(i, i + windowSize).join('');
+            const next = hist[i + windowSize];
+            
+            if (!patterns[pattern]) {
+                patterns[pattern] = { B: 0, P: 0 };
+            }
+            patterns[pattern][next]++;
+        }
+
+        const currentPattern = hist.slice(-windowSize).join('');
+        const currentStats = patterns[currentPattern] || { B: 0, P: 0 };
+        const total = currentStats.B + currentStats.P;
+
+        let prediction = 'B';
+        let confidence = 0.5;
+        if (total > 0) {
+            const bProb = currentStats.B / total;
+            prediction = bProb > 0.5 ? 'B' : 'P';
+            confidence = Math.abs(bProb - 0.5) * 2;
+            confidence = Math.min(0.9, Math.max(0.5, confidence));
+        }
+
+        return {
+            success: true,
+            currentPattern: currentPattern,
+            patternStats: currentStats,
+            totalMatches: total,
+            prediction: prediction,
+            confidence: confidence,
+            allPatterns: patterns,
+            timestamp: new Date().toISOString()
+        };
+    }
+
+    predictWithProbability(history = null) {
+        const hist = history || this.bridge.history;
+        if (hist.length < this.minHistoryLength) {
+            return { success: false, message: 'Không đủ dữ liệu' };
+        }
+
+        const bCount = hist.filter(x => x === 'B').length;
+        const pCount = hist.length - bCount;
+        const baseProbB = bCount / hist.length;
+
+        const condProb = this.calculateConditionalProbabilities(hist);
+
+        const analyzer = new BaccaratBridgeAnalyzer(hist);
+        const bridge = analyzer.detectCurrentBridge();
+        const entropy = Utils.entropy(hist);
+        const zScore = Utils.zScore(hist);
+
+        let adjustedProbB = baseProbB;
+
+        if (bridge.type === 'bệt') {
+            adjustedProbB = bridge.side === 'B' ? adjustedProbB * 1.2 : adjustedProbB * 0.8;
+        }
+
+        if (entropy < 0.5) {
+            adjustedProbB = adjustedProbB > 0.5 ? adjustedProbB * 1.15 : adjustedProbB * 0.85;
+        }
+
+        if (Math.abs(zScore) > 2) {
+            adjustedProbB = zScore > 0 ? adjustedProbB * 0.9 : adjustedProbB * 1.1;
+        }
+
+        if (condProb && condProb.nextProb) {
+            adjustedProbB = adjustedProbB * 0.3 + condProb.nextProb.B * 0.7;
+        }
+
+        adjustedProbB = Math.max(0.1, Math.min(0.9, adjustedProbB));
+
+        const prediction = adjustedProbB > 0.5 ? 'B' : 'P';
+        const confidence = Math.abs(adjustedProbB - 0.5) * 2;
+
+        return {
+            success: true,
+            prediction: prediction,
+            probability: {
+                B: adjustedProbB,
+                P: 1 - adjustedProbB
+            },
+            confidence: Math.min(0.95, confidence),
+            baseProbability: baseProbB,
+            bridge: bridge,
+            entropy: entropy,
+            zScore: zScore,
+            conditionalProb: condProb,
+            timestamp: new Date().toISOString()
+        };
+    }
+
+    calculateConditionalProbabilities(history) {
+        if (history.length < 3) return null;
+
+        const last1 = history.slice(-1);
+        const last2 = history.slice(-2);
+        const last3 = history.slice(-3);
+
+        const result = {
+            last1: last1[0],
+            last2: last2.join(''),
+            last3: last3.join(''),
+            nextProb: { B: 0, P: 0 }
+        };
+
+        let bCount = 0, pCount = 0;
+        let matches = 0;
+
+        for (let i = 0; i < history.length - 3; i++) {
+            if (history[i] === last1[0] && 
+                history[i + 1] === last2[1] &&
+                history[i + 2] === last3[2]) {
+                matches++;
+                const next = history[i + 3];
+                if (next === 'B') bCount++;
+                else if (next === 'P') pCount++;
+            }
+        }
+
+        if (matches > 0) {
+            result.nextProb.B = bCount / matches;
+            result.nextProb.P = pCount / matches;
+            result.matches = matches;
+        }
+
+        return result;
+    }
+}
+
 // ==================== META ENSEMBLE ULTRA ====================
 class MultiAIEnsembleUltra {
   constructor() {
@@ -667,6 +1098,10 @@ class TsKhangBridge {
     return this.analyzer.detectStreaks();
   }
 
+  getRuns() {
+    return this.analyzer.detectRuns();
+  }
+
   getStats() {
     const total = this.history.length;
     if (total === 0) return { total: 0, B: 0, P: 0, last10: [], winRate: 0 };
@@ -725,6 +1160,248 @@ class TsKhangBridge {
   }
 }
 
+// ==================== HÀM DỰ ĐOÁN ĐỘC LẬP ====================
+function predictBaccarat(history, options = {}) {
+    const defaultOptions = {
+        method: 'advanced',
+        riskLevel: 'medium',
+        sequenceLength: 5,
+        windowSize: 5
+    };
+    
+    const config = { ...defaultOptions, ...options };
+    
+    if (!history || !Array.isArray(history) || history.length === 0) {
+        return {
+            success: false,
+            error: 'Lịch sử không hợp lệ',
+            prediction: 'B',
+            confidence: 0.5,
+            timestamp: new Date().toISOString()
+        };
+    }
+    
+    const cleanHistory = history.filter(r => r === 'B' || r === 'P');
+    if (cleanHistory.length < 3) {
+        return {
+            success: false,
+            error: `Cần ít nhất 3 kết quả (hiện có ${cleanHistory.length})`,
+            prediction: 'B',
+            confidence: 0.5,
+            timestamp: new Date().toISOString()
+        };
+    }
+    
+    const tempBridge = new TsKhangBridge(cleanHistory);
+    const predictor = new BaccaratPredictor(tempBridge);
+    
+    let result;
+    
+    switch (config.method) {
+        case 'basic':
+            result = predictor.predict();
+            break;
+        case 'advanced':
+            result = predictor.predictWithStrategy();
+            break;
+        case 'probability':
+            result = predictor.predictWithProbability();
+            break;
+        case 'strategy':
+            result = predictor.predictWithRisk(null, config.riskLevel);
+            break;
+        case 'sequence':
+            result = predictor.predictSequence(config.sequenceLength);
+            break;
+        case 'pattern':
+            result = predictor.findPatterns(null, config.windowSize);
+            break;
+        default:
+            result = predictor.predictWithStrategy();
+    }
+    
+    return {
+        ...result,
+        method: config.method,
+        historyLength: cleanHistory.length,
+        timestamp: new Date().toISOString(),
+        version: '3.0'
+    };
+}
+
+function quickPredict(history) {
+    if (!history || history.length < 3) {
+        return { prediction: 'B', confidence: 0.5 };
+    }
+    
+    const clean = history.filter(r => r === 'B' || r === 'P');
+    const analyzer = new BaccaratBridgeAnalyzer(clean);
+    const bridge = analyzer.detectCurrentBridge();
+    const patterns = analyzer.detectPatterns();
+    
+    let score = 0;
+    const last = clean[clean.length - 1];
+    
+    if (bridge.type === 'bệt' && bridge.length >= 3) {
+        score = bridge.side === 'B' ? -0.3 : 0.3;
+    } else if (bridge.type === 'so-le' && bridge.length >= 2) {
+        score = bridge.side === 'B' ? 0.4 : -0.4;
+    }
+    
+    const last2 = clean.slice(-2).join('');
+    if (patterns[last2] && patterns[last2] > 2) {
+        const next = last2 === 'BB' ? -0.2 : (last2 === 'PP' ? 0.2 : 0);
+        score += next;
+    }
+    
+    const ent = Utils.entropy(clean);
+    if (ent < 0.4) {
+        score += (last === 'B' ? -0.15 : 0.15);
+    }
+    
+    const prediction = score > 0 ? 'P' : 'B';
+    const confidence = Math.min(0.85, 0.5 + Math.abs(score));
+    
+    return {
+        prediction,
+        confidence,
+        score,
+        bridge: bridge.type,
+        entropy: ent
+    };
+}
+
+function predictByStrategy(history, strategy = 'martingale') {
+    const clean = history.filter(r => r === 'B' || r === 'P');
+    if (clean.length < 5) {
+        return { prediction: 'B', confidence: 0.5, strategy: strategy };
+    }
+    
+    let prediction = 'B';
+    let confidence = 0.5;
+    const analyzer = new BaccaratBridgeAnalyzer(clean);
+    const bridge = analyzer.detectCurrentBridge();
+    const streaks = analyzer.detectStreaks();
+    const patterns = analyzer.detectPatterns();
+    
+    switch (strategy) {
+        case 'martingale':
+            if (bridge.type === 'bệt' && bridge.length >= 4) {
+                prediction = bridge.side === 'B' ? 'P' : 'B';
+                confidence = 0.7 + bridge.length * 0.02;
+            } else {
+                prediction = bridge.side || 'B';
+                confidence = 0.55;
+            }
+            break;
+            
+        case 'paroli':
+            if (bridge.type === 'so-le') {
+                prediction = bridge.side || 'B';
+                confidence = 0.65;
+            } else if (bridge.type === 'bệt' && bridge.length < 4) {
+                prediction = bridge.side || 'B';
+                confidence = 0.6;
+            } else {
+                const bCount = clean.filter(x => x === 'B').length;
+                prediction = bCount > clean.length / 2 ? 'B' : 'P';
+                confidence = 0.55;
+            }
+            break;
+            
+        case 'flat':
+            const bFreq = clean.filter(x => x === 'B').length / clean.length;
+            prediction = bFreq > 0.5 ? 'B' : 'P';
+            confidence = Math.abs(bFreq - 0.5) * 2 + 0.3;
+            break;
+            
+        case 'trend':
+            const last3 = clean.slice(-3).join('');
+            const trendMap = {
+                'BBB': 'P', 'PPP': 'B', 'BBP': 'P', 'PPB': 'B',
+                'BPB': 'P', 'PBP': 'B', 'BPP': 'B', 'PBB': 'P'
+            };
+            prediction = trendMap[last3] || 'B';
+            confidence = 0.6;
+            if (bridge.type === 'bệt' && bridge.length >= 3) {
+                confidence = 0.75;
+            }
+            break;
+            
+        default:
+            prediction = 'B';
+            confidence = 0.5;
+    }
+    
+    return {
+        prediction,
+        confidence: Math.min(0.92, confidence),
+        strategy: strategy,
+        bridge: bridge.type,
+        timestamp: new Date().toISOString()
+    };
+}
+
+function comprehensivePredict(history) {
+    const clean = history.filter(r => r === 'B' || r === 'P');
+    if (clean.length < 10) {
+        return {
+            prediction: 'B',
+            confidence: 0.5,
+            methods: {},
+            final: 'B',
+            timestamp: new Date().toISOString()
+        };
+    }
+    
+    const methods = {
+        basic: predictBaccarat(clean, { method: 'basic' }),
+        strategy: predictBaccarat(clean, { method: 'strategy' }),
+        probability: predictBaccarat(clean, { method: 'probability' }),
+        pattern: predictBaccarat(clean, { method: 'pattern' }),
+        quick: quickPredict(clean)
+    };
+    
+    let bVotes = 0, pVotes = 0;
+    let totalConfidence = 0;
+    
+    Object.entries(methods).forEach(([name, result]) => {
+        const pred = result.prediction || result.finalDecision || 'B';
+        const conf = result.confidence || 0.5;
+        
+        if (pred === 'B') {
+            bVotes += conf;
+        } else {
+            pVotes += conf;
+        }
+        totalConfidence += conf;
+    });
+    
+    const final = bVotes > pVotes ? 'B' : 'P';
+    const confidence = Math.abs(bVotes - pVotes) / totalConfidence;
+    
+    const stats = {
+        B: bVotes,
+        P: pVotes,
+        total: totalConfidence,
+        ratio: (bVotes / totalConfidence).toFixed(3)
+    };
+    
+    return {
+        prediction: final,
+        confidence: Math.min(0.95, confidence),
+        methods: methods,
+        stats: stats,
+        details: {
+            bridge: new BaccaratBridgeAnalyzer(clean).detectCurrentBridge(),
+            entropy: Utils.entropy(clean),
+            zScore: Utils.zScore(clean),
+            historyLength: clean.length
+        },
+        timestamp: new Date().toISOString()
+    };
+}
+
 // ==================== KHỞI TẠO APP ====================
 const app = express();
 app.use(express.json());
@@ -735,6 +1412,7 @@ app.use((req, res, next) => {
 });
 
 const tsKhang = new TsKhangBridge();
+const predictor = new BaccaratPredictor(tsKhang);
 
 // ==================== API ENDPOINTS ====================
 app.get('/api/baccarat', (req, res) => {
@@ -756,8 +1434,59 @@ app.get('/api/predict', (req, res) => {
     const stats = tsKhang.getStats();
     const patterns = tsKhang.getPatterns();
     const streaks = tsKhang.getStreaks();
+    const runs = tsKhang.getRuns();
     const pred = tsKhang.predictCurrent();
-    res.json({ success: true, prediction: pred.finalDecision, confidence: pred.confidence, bridge, stats, vote: pred.vote, mc: pred.mc, patterns, streaks, entropy: pred.entropy, zScore: pred.zScore, details: pred.details });
+    res.json({ success: true, prediction: pred.finalDecision, confidence: pred.confidence, bridge, stats, vote: pred.vote, mc: pred.mc, patterns, streaks, runs, entropy: pred.entropy, zScore: pred.zScore, details: pred.details });
+});
+
+app.get('/api/predict/advanced', (req, res) => {
+    const { strategy, risk, sequence, window } = req.query;
+    
+    let result;
+    
+    if (sequence) {
+        const len = parseInt(sequence) || 5;
+        result = predictor.predictSequence(len);
+    } else if (strategy) {
+        result = predictor.predictWithStrategy();
+    } else if (risk) {
+        const riskLevel = risk === 'low' ? 'low' : (risk === 'high' ? 'high' : 'medium');
+        result = predictor.predictWithRisk(null, riskLevel);
+    } else if (window) {
+        const ws = parseInt(window) || 5;
+        result = predictor.findPatterns(null, ws);
+    } else {
+        result = predictor.predict();
+    }
+    
+    res.json(result);
+});
+
+app.get('/api/predict/evaluate', (req, res) => {
+    const result = predictor.evaluateAccuracy();
+    res.json(result);
+});
+
+app.get('/api/predict/probability', (req, res) => {
+    const result = predictor.predictWithProbability();
+    res.json(result);
+});
+
+app.get('/api/predict/realtime', (req, res) => {
+    const result = predictor.getRealTimePrediction();
+    res.json(result);
+});
+
+app.get('/api/predict/patterns', (req, res) => {
+    const windowSize = parseInt(req.query.window) || 5;
+    const result = predictor.findPatterns(null, windowSize);
+    res.json(result);
+});
+
+app.get('/api/predict/sequence/:length', (req, res) => {
+    const length = parseInt(req.params.length) || 5;
+    const result = predictor.predictSequence(length);
+    res.json(result);
 });
 
 app.post('/api/train', (req, res) => {
@@ -780,7 +1509,8 @@ app.get('/api/status', (req, res) => {
     const bridge = tsKhang.getBridgeInfo();
     const patterns = tsKhang.getPatterns();
     const streaks = tsKhang.getStreaks();
-    res.json({ success: true, historyLength: tsKhang.history.length, stats, bridge, patterns, streaks, weights: tsKhang.ensemble.weights, modules: Object.keys(tsKhang.ensemble.modules).length, performanceLog: tsKhang.ensemble.performanceLog.slice(-20) });
+    const runs = tsKhang.getRuns();
+    res.json({ success: true, historyLength: tsKhang.history.length, stats, bridge, patterns, streaks, runs, weights: tsKhang.ensemble.weights, modules: Object.keys(tsKhang.ensemble.modules).length, performanceLog: tsKhang.ensemble.performanceLog.slice(-20) });
 });
 
 app.get('/api/backtest', (req, res) => {
@@ -876,6 +1606,12 @@ async function start() {
         console.log(`   GET  /api/baccarat/:table`);
         console.log(`   GET  /api/latest`);
         console.log(`   GET  /api/predict`);
+        console.log(`   GET  /api/predict/advanced`);
+        console.log(`   GET  /api/predict/evaluate`);
+        console.log(`   GET  /api/predict/probability`);
+        console.log(`   GET  /api/predict/realtime`);
+        console.log(`   GET  /api/predict/patterns`);
+        console.log(`   GET  /api/predict/sequence/:length`);
         console.log(`   POST /api/train`);
         console.log(`   POST /api/train/batch`);
         console.log(`   GET  /api/status`);
@@ -895,7 +1631,12 @@ module.exports = {
     TsKhangBridge, 
     MultiAIEnsembleUltra, 
     BaccaratBridgeAnalyzer,
+    BaccaratPredictor,
     Utils,
+    predictBaccarat,
+    quickPredict,
+    predictByStrategy,
+    comprehensivePredict,
     app,
     session,
     login,
@@ -904,5 +1645,6 @@ module.exports = {
     autoUpdate,
     baccaratData,
     lastUpdate,
-    tsKhang
+    tsKhang,
+    predictor
 };
