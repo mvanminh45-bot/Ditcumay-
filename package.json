@@ -4,16 +4,14 @@
   "description": "SXBCR API",
   "main": "sxbcr.js",
   "scripts": {
-    "start": "node sxbcr.js",
-    "dev": "node --watch sxbcr.js"
+    "start": "node sxbcr.js"
   },
   "dependencies": {
     "axios": "^1.11.0",
-    "express": "^5.1.0"
+    "express": "^5.1.0",
+    "ws": "^8.18.3"
   },
   "engines": {
     "node": ">=20"
-  },
-  "private": true,
-  "license": "MIT"
+  }
 }
